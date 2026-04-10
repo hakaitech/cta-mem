@@ -41,12 +41,12 @@ With --fix, deletes orphaned memories from the database.`,
 }
 
 type gcReport struct {
-	Orphaned    []gcOrphan  `json:"orphaned_memories"`
-	Stale       []gcStale   `json:"stale_sessions"`
-	Unembedded  []gcUnembed `json:"unembedded_memories"`
-	Unlinked    []string    `json:"unlinked_files"`
-	FixApplied  bool        `json:"fix_applied"`
-	Deleted     int         `json:"deleted_count"`
+	Orphaned   []gcOrphan  `json:"orphaned_memories"`
+	Stale      []gcStale   `json:"stale_sessions"`
+	Unembedded []gcUnembed `json:"unembedded_memories"`
+	Unlinked   []string    `json:"unlinked_files"`
+	FixApplied bool        `json:"fix_applied"`
+	Deleted    int         `json:"deleted_count"`
 }
 
 type gcOrphan struct {
@@ -190,7 +190,8 @@ func runGC(ctx context.Context, pool *pgxpool.Pool) error {
 	}
 
 	// Human-readable output
-	fmt.Println("=== CTA Memory GC Report ===\n")
+	fmt.Println("=== CTA Memory GC Report ===")
+	fmt.Println()
 
 	fmt.Printf("Orphaned memories (file deleted): %d\n", len(report.Orphaned))
 	for _, o := range report.Orphaned {
