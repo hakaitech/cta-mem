@@ -9,12 +9,16 @@ import (
 	"github.com/spf13/cobra"
 )
 
+// Version is set at build time via -ldflags.
+var Version = "dev"
+
 var OutputJSON bool
 
 var rootCmd = &cobra.Command{
-	Use:   "cta-mem",
-	Short: "CTA agent memory manager",
-	Long:  "CLI tool to manage CTA agent memory stored in PostgreSQL.",
+	Use:     "cta-mem",
+	Short:   "CTA agent memory manager",
+	Long:    "CLI tool to manage CTA agent memory stored in PostgreSQL.",
+	Version: Version,
 }
 
 func init() {

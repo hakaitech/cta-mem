@@ -134,7 +134,7 @@ func updateMemory(ctx context.Context, pool *pgxpool.Pool, id int) error {
 	}
 
 	// Re-embed if content-affecting fields changed
-	if needsReembed && isOllamaAvailable() {
+	if needsReembed && isEmbedAvailable() {
 		if err := embedMemory(ctx, pool, id); err != nil {
 			fmt.Fprintf(os.Stderr, "Warning: re-embedding failed: %v\n", err)
 		}
