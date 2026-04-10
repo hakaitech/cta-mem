@@ -181,9 +181,9 @@ func indexFile(filePath string, sessionID string) error {
 
 	fmt.Printf("Indexed memory #%d: %s (%s) [%s]\n", id, name, memType, absPath)
 
-	// Fire off background embedding if Ollama is reachable.
+	// Fire off background embedding if provider is reachable.
 	// The goroutine creates its own pool since the caller's pool is closed on return.
-	if isOllamaAvailable() {
+	if isEmbedAvailable() {
 		fmt.Println("  -> embedding queued")
 		go func() {
 			bgCtx := context.Background()

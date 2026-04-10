@@ -3,7 +3,7 @@ package cmd
 import (
 	"context"
 	"fmt"
-	"strconv"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/spf13/cobra"
@@ -22,8 +22,14 @@ func init() {
 
 var embedCmd = &cobra.Command{
 	Use:   "embed [id]",
-	Short: "Generate embeddings for memories via Ollama",
-	Long: `Embed memories using the Ollama embedding API.
+	Short: "Generate embeddings for memories via Gemini or Ollama",
+	Long: `Embed memories using the configured embedding provider.
+
+Provider selection (in order):
+  1. CTA_EMBED_PROVIDER env var ("gemini" or "ollama")
+  2. Auto: gemini if GEMINI_API_KEY is set, else ollama
+
+Gemini uses batch embedding (up to 100 per API call) for --all.
 
   cta-mem embed <id>        Embed a single memory by ID
   cta-mem embed --all       Embed all memories missing embeddings
@@ -41,11 +47,13 @@ var embedCmd = &cobra.Command{
 		}
 		defer pool.Close()
 
-		// Single memory by ID
+		fmt.Printf("Provider: %s\n", embedProvider())
+
+		// Single memory
 		if len(args) == 1 {
-			id, err := strconv.Atoi(args[0])
-			if err != nil {
-				return fmt.Errorf("invalid id: %w", err)
+			var id int
+			if _, err := fmt.Sscanf(args[0], "%d", &id); err != nil {
+				return fmt.Errorf("invalid memory ID: %s", args[0])
 			}
 			return embedMemory(ctx, pool, id)
 		}
@@ -56,45 +64,65 @@ var embedCmd = &cobra.Command{
 }
 
 // embedAllPending embeds every memory that has a NULL embedding.
+// Uses batch API for Gemini, sequential for Ollama.
 func embedAllPending(ctx context.Context, pool *pgxpool.Pool) error {
 	rows, err := pool.Query(ctx,
-		`SELECT id FROM memories WHERE embedding IS NULL ORDER BY id`,
+		`SELECT id, COALESCE(name,''), COALESCE(type,''), COALESCE(description,''), COALESCE(content,'')
+		 FROM memories WHERE embedding IS NULL ORDER BY id`,
 	)
 	if err != nil {
 		return fmt.Errorf("query pending embeddings: %w", err)
 	}
 	defer rows.Close()
 
-	var ids []int
+	var pending []memoryRow
 	for rows.Next() {
-		var id int
-		if err := rows.Scan(&id); err != nil {
-			return fmt.Errorf("scan pending id: %w", err)
+		var r memoryRow
+		if err := rows.Scan(&r.ID, &r.Name, &r.Type, &r.Description, &r.Content); err != nil {
+			return fmt.Errorf("scan row: %w", err)
 		}
-		ids = append(ids, id)
+		pending = append(pending, r)
 	}
 	if err := rows.Err(); err != nil {
 		return fmt.Errorf("iterate pending rows: %w", err)
 	}
 
-	if len(ids) == 0 {
+	if len(pending) == 0 {
 		fmt.Println("All memories already have embeddings.")
 		return nil
 	}
 
-	fmt.Printf("Found %d memories without embeddings.\n", len(ids))
+	fmt.Printf("Found %d memories without embeddings.\n", len(pending))
 
-	embedded := 0
-	errors := 0
-	for _, id := range ids {
-		if err := embedMemory(ctx, pool, id); err != nil {
-			fmt.Printf("Error embedding memory #%d: %v\n", id, err)
-			errors++
-		} else {
-			embedded++
+	start := time.Now()
+	totalOK, totalFail := 0, 0
+
+	if embedProvider() == "gemini" {
+		// Process in batches of geminiBatchMax (100)
+		for i := 0; i < len(pending); i += geminiBatchMax {
+			end := i + geminiBatchMax
+			if end > len(pending) {
+				end = len(pending)
+			}
+			batch := pending[i:end]
+			fmt.Printf("Batch %d-%d of %d...\n", i+1, end, len(pending))
+			ok, fail := embedBatch(ctx, pool, batch)
+			totalOK += ok
+			totalFail += fail
+		}
+	} else {
+		// Sequential for Ollama
+		for _, r := range pending {
+			if err := embedMemory(ctx, pool, r.ID); err != nil {
+				fmt.Printf("Error embedding memory #%d: %v\n", r.ID, err)
+				totalFail++
+			} else {
+				totalOK++
+			}
 		}
 	}
 
-	fmt.Printf("\nEmbedding complete: %d embedded, %d errors\n", embedded, errors)
+	elapsed := time.Since(start)
+	fmt.Printf("\nDone: %d embedded, %d errors (%s)\n", totalOK, totalFail, elapsed.Round(time.Millisecond))
 	return nil
 }

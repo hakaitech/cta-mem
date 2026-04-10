@@ -134,8 +134,10 @@ You have a persistent memory system backed by PostgreSQL and the filesystem. Ses
 | Component | Location |
 |-----------|----------|
 | **Session files** | `/mnt/hs_data/CTA/sessions/<session-id>/` |
+| **JSONL archive** | `/mnt/hs_data/CTA/jsonl/` (ingested Claude Code session logs) |
 | **Database** | PostgreSQL 17 — Docker container `cta-postgres`, port 5433, DB `cta_memory` |
 | **CLI** | `cta-mem` (Go binary, `~/sandbox/bin/cta-mem`) |
+| **Embedding** | Gemini API (`gemini-embedding-001`, 768d) via `GEMINI_API_KEY`. Fallback: Ollama. Tagged `<step>/<turn>` input format. |
 | **Bootstrap** | `MEMORY.md` at `~/.claude/agent-memory/critical-thinking-agent/` — auto-loaded into system prompt, max 200 lines |
 
 ### Session Lifecycle
@@ -146,7 +148,11 @@ Every conversation gets its own isolated session. Sessions are **not** sequentia
 2. **Update topic**: Once you know what the conversation is about, update the DB: `docker exec cta-postgres psql -U cta -d cta_memory -c "UPDATE sessions SET topic='<topic>' WHERE id='$CTA_SESSION_ID';"`
 3. **During**: Write `.md` files with YAML frontmatter into `$CTA_SESSION_DIR`. Index each: `cta-mem index <file> --session $CTA_SESSION_ID`
 4. **End**: Write a `summary.md` in the session directory with key decisions, outcomes, and open threads. Index it.
-5. **Stop (automatic)**: A `Stop` hook (`cta-session-end.sh`) bulk-indexes and embeds all recently modified session files.
+5. **Stop (automatic)**: A `Stop` hook (`cta-session-end.sh`):
+   - Bulk-indexes recently modified session `.md` files
+   - Populates session summary + closes sessions with `summary.md`
+   - Ingests the current session's JSONL transcript via `cta-mem ingest` (auto-splits into parent gem + parts for large sessions, archived to `/mnt/hs_data/CTA/jsonl/`)
+   - Batch-embeds all pending memories via Gemini API (~3s per 100 memories)
 
 ### Memory File Format
 
@@ -169,9 +175,11 @@ cta-mem session-auto --json          # Auto-create next session (used by hook)
 cta-mem session-new <id> <topic>     # Manually create session (rarely needed)
 cta-mem index <file> --session <id>  # Parse frontmatter, upsert into PG
 cta-mem bulk-index <dir> --session   # Index all .md files in a directory
-cta-mem search <query>               # Full-text ranked search (top 20)
+cta-mem ingest <file.jsonl> --session <id>  # Ingest Claude Code JSONL session
+cta-mem search <query>               # Hybrid search (Gemini embeddings + full-text)
 cta-mem list [--type <type>]         # List/filter memories
 cta-mem get <id>                     # Full content dump by ID
+cta-mem embed --all                  # Batch embed pending (Gemini: 100/call)
 cta-mem stats                        # Counts and date ranges
 cta-mem session-list                 # All sessions
 ```
@@ -203,19 +211,23 @@ There is NO global "current context" file. Context is loaded on demand:
 
 ### Searching Past Context
 
-**Primary** — full-text search across all indexed memories:
+**Primary** — hybrid search (Gemini embeddings + full-text via RRF fusion):
 ```bash
-cta-mem search "<query>"
+cta-mem search "<query>"               # Hybrid (default)
+cta-mem search "<query>" --semantic     # Pure vector similarity
+cta-mem search "<query>" --tag parent-gem  # Find session index gems
 ```
+
+**Session transcripts** — ingested JSONL sessions are searchable as `context` memories. Multi-part sessions have a parent gem (tag: `parent-gem`) with `memory-id` refs to children. Use `cta-mem get <id>` to drill into parts.
 
 **Fallback** — grep session directories directly:
 ```
 Grep pattern="<term>" path="/mnt/hs_data/CTA/sessions/" glob="*.md"
 ```
 
-**Last resort** — session transcript logs:
+**Last resort** — raw JSONL archives:
 ```
-Grep pattern="<term>" path="/home/hakaitech/.claude/projects/" glob="*.jsonl"
+Grep pattern="<term>" path="/mnt/hs_data/CTA/jsonl/" glob="*.jsonl"
 ```
 
 ### Workflow Per Conversation
