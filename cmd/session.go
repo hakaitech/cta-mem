@@ -11,7 +11,13 @@ import (
 	"github.com/spf13/cobra"
 )
 
-const sessionsBaseDir = "/mnt/hs_data/CTA/sessions"
+// sessionsBaseDir is overridable via CTA_SESSIONS_DIR for hosts without /mnt (e.g. macOS).
+var sessionsBaseDir = func() string {
+	if v := os.Getenv("CTA_SESSIONS_DIR"); v != "" {
+		return v
+	}
+	return "/mnt/hs_data/CTA/sessions"
+}()
 
 var (
 	sessionAutoTopic string

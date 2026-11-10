@@ -15,7 +15,13 @@ import (
 	"github.com/spf13/cobra"
 )
 
-const jsonlArchiveDir = "/mnt/hs_data/CTA/jsonl"
+// jsonlArchiveDir is overridable via CTA_JSONL_DIR for hosts without /mnt (e.g. macOS).
+var jsonlArchiveDir = func() string {
+	if v := os.Getenv("CTA_JSONL_DIR"); v != "" {
+		return v
+	}
+	return "/mnt/hs_data/CTA/jsonl"
+}()
 
 var ingestSessionID string
 
