@@ -216,6 +216,8 @@ func runLexicalSearch(ctx context.Context, pool *pgxpool.Pool, query string) err
 // --- Semantic search ---
 
 func runSemanticSearch(ctx context.Context, pool *pgxpool.Pool, query string) error {
+	warnEmbedModelSkew(ctx, pool)
+	tuneVectorSearch(ctx, pool, searchLimit)
 	queryVec, err := embedText(ctx, query)
 	if err != nil {
 		return fmt.Errorf("embed query: %w", err)
@@ -365,6 +367,8 @@ func fetchLexicalResults(ctx context.Context, pool *pgxpool.Pool, query string) 
 }
 
 func fetchSemanticResults(ctx context.Context, pool *pgxpool.Pool, query string) ([]searchResultFull, error) {
+	warnEmbedModelSkew(ctx, pool)
+	tuneVectorSearch(ctx, pool, searchLimit)
 	queryVec, err := embedText(ctx, query)
 	if err != nil {
 		return nil, fmt.Errorf("embed query for hybrid: %w", err)

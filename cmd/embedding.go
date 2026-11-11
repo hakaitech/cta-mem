@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -119,6 +120,102 @@ const (
 	geminiBatchMax   = 100 // max texts per batchEmbedContents call
 )
 
+// activeEmbedModel names the model behind the current provider. Stored per row
+// so a vector's origin is recoverable; two providers at the same dimensionality
+// are otherwise indistinguishable and their similarity scores are meaningless.
+func activeEmbedModel() string {
+	if embedProvider() == "gemini" {
+		return geminiEmbedModel
+	}
+	return ollamaModel()
+}
+
+// ensureEmbedSchema adds the provenance column. The schema is managed out of
+// band, so this is idempotent and safe to call on every embed path.
+func ensureEmbedSchema(ctx context.Context, pool *pgxpool.Pool) error {
+	_, err := pool.Exec(ctx,
+		`ALTER TABLE memories ADD COLUMN IF NOT EXISTS embed_model text`)
+	if err != nil {
+		return fmt.Errorf("ensure embed_model column: %w", err)
+	}
+	return nil
+}
+
+// corpusEmbedModel returns the model behind most existing vectors, and how many
+// rows disagree with it. Rows predating the column report as "" (unknown).
+func corpusEmbedModel(ctx context.Context, pool *pgxpool.Pool) (string, int, error) {
+	var model string
+	var rows, others int
+	err := pool.QueryRow(ctx, `
+		SELECT COALESCE(embed_model,''), count(*)
+		FROM memories WHERE embedding IS NOT NULL
+		GROUP BY 1 ORDER BY 2 DESC LIMIT 1`).Scan(&model, &rows)
+	if err != nil {
+		return "", 0, nil // empty corpus: nothing to disagree with
+	}
+	_ = pool.QueryRow(ctx, `
+		SELECT count(*) FROM memories
+		WHERE embedding IS NOT NULL AND COALESCE(embed_model,'') <> $1`,
+		model).Scan(&others)
+	return model, others, nil
+}
+
+// hnswEFSearch is the HNSW candidate-list size. pgvector defaults to 40, which
+// under-recalls badly on this corpus: a dense cluster of near-duplicate session
+// parts traps the greedy traversal, so isolated rows — including the true best
+// match — are never reached. Raising it costs little at this scale.
+func hnswEFSearch(limit int) int {
+	ef := 200
+	if v := os.Getenv("CTA_HNSW_EF_SEARCH"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			ef = n
+		}
+	}
+	if ef < limit {
+		ef = limit // pgvector returns fewer than `limit` rows when ef_search < limit
+	}
+	return ef
+}
+
+// tuneVectorSearch raises recall for the connection about to run a vector scan.
+func tuneVectorSearch(ctx context.Context, pool *pgxpool.Pool, limit int) {
+	_, _ = pool.Exec(ctx, `SELECT set_config('hnsw.ef_search', $1, false)`,
+		strconv.Itoa(hnswEFSearch(limit)))
+}
+
+// warnEmbedModelSkew tells the caller how much of the corpus the query vector
+// cannot meaningfully rank. Those rows still surface lexically via hybrid, so
+// this is a warning rather than an error.
+func warnEmbedModelSkew(ctx context.Context, pool *pgxpool.Pool) {
+	model, others, err := corpusEmbedModel(ctx, pool)
+	if err != nil || others == 0 || model == "" {
+		return
+	}
+	fmt.Fprintf(os.Stderr,
+		"warning: %d row(s) were embedded by a model other than %q and will "+
+			"score as noise against this query vector; "+
+			"run: cta-mem embed --mismatched\n", others, model)
+}
+
+// guardEmbedModel refuses to write a vector from a different model than the one
+// behind the corpus. Mixing spaces does not error at the database level: the
+// dimensions match, so the damage shows up only as silently wrong rankings.
+func guardEmbedModel(ctx context.Context, pool *pgxpool.Pool) error {
+	if embedForce || embedMismatched {
+		return nil
+	}
+	model, _, err := corpusEmbedModel(ctx, pool)
+	if err != nil || model == "" || model == activeEmbedModel() {
+		return nil
+	}
+	return fmt.Errorf(
+		"refusing to write %s vectors into a corpus embedded by %s —\n"+
+			"  their similarity scores are not comparable. Either set the provider\n"+
+			"  back (CTA_EMBED_PROVIDER / GEMINI_API_KEY), or re-embed the whole\n"+
+			"  corpus with: cta-mem embed --all --force",
+		activeEmbedModel(), model)
+}
+
 func geminiAPIKey() string {
 	return os.Getenv("GEMINI_API_KEY")
 }
@@ -126,9 +223,9 @@ func geminiAPIKey() string {
 // --- Single embed ---
 
 type geminiEmbedRequest struct {
-	Model                string       `json:"model"`
+	Model                string        `json:"model"`
 	Content              geminiContent `json:"content"`
-	OutputDimensionality int          `json:"outputDimensionality"`
+	OutputDimensionality int           `json:"outputDimensionality"`
 }
 
 type geminiContent struct {
@@ -202,9 +299,9 @@ type geminiBatchRequest struct {
 }
 
 type geminiBatchEntry struct {
-	Model                string       `json:"model"`
+	Model                string        `json:"model"`
 	Content              geminiContent `json:"content"`
-	OutputDimensionality int          `json:"outputDimensionality"`
+	OutputDimensionality int           `json:"outputDimensionality"`
 }
 
 type geminiBatchResponse struct {
@@ -287,13 +384,37 @@ func geminiBatchEmbed(ctx context.Context, texts []string) ([][]float32, error) 
 // ---------------------------------------------------------------------------
 
 // embedText dispatches to the active provider.
+//
+// A rejected Gemini key is reported with a usable hint rather than a raw 400.
+// Falling through to Ollama is opt-in (CTA_EMBED_FALLBACK=1) and never the
+// default: it would write a second, incomparable vector space into the corpus.
 func embedText(ctx context.Context, text string) ([]float32, error) {
-	switch embedProvider() {
-	case "gemini":
-		return geminiEmbedText(ctx, text)
-	default:
+	if embedProvider() != "gemini" {
 		return ollamaEmbedText(ctx, text)
 	}
+	vec, err := geminiEmbedText(ctx, text)
+	if err == nil || !isGeminiAuthError(err) {
+		return vec, err
+	}
+	if os.Getenv("CTA_EMBED_FALLBACK") == "1" {
+		fmt.Fprintf(os.Stderr,
+			"warning: Gemini key rejected; CTA_EMBED_FALLBACK=1 so using %s — "+
+				"this writes a vector space incomparable with existing rows\n",
+			ollamaModel())
+		return ollamaEmbedText(ctx, text)
+	}
+	return nil, fmt.Errorf("%w\n  GEMINI_API_KEY is set but rejected. Replace it, "+
+		"or set CTA_EMBED_PROVIDER=ollama to use the local model", err)
+}
+
+// isGeminiAuthError reports whether a failure is the key being refused, as
+// opposed to a transient problem like a quota ceiling that retrying can clear.
+func isGeminiAuthError(err error) bool {
+	s := err.Error()
+	return strings.Contains(s, "API_KEY_INVALID") ||
+		strings.Contains(s, "API key not valid") ||
+		strings.Contains(s, "status 401") ||
+		strings.Contains(s, "status 403")
 }
 
 // isEmbedAvailable returns true if the active provider is reachable.
@@ -332,8 +453,8 @@ func embedMemory(ctx context.Context, pool *pgxpool.Pool, memoryID int) error {
 	}
 
 	_, err = pool.Exec(ctx,
-		`UPDATE memories SET embedding = $1 WHERE id = $2`,
-		pgvector.NewVector(vec), memoryID,
+		`UPDATE memories SET embedding = $1, embed_model = $2 WHERE id = $3`,
+		pgvector.NewVector(vec), activeEmbedModel(), memoryID,
 	)
 	if err != nil {
 		return fmt.Errorf("store embedding for memory #%d: %w", memoryID, err)
@@ -383,7 +504,9 @@ func embedBatch(ctx context.Context, pool *pgxpool.Pool, rows []memoryRow) (int,
 	start := time.Now()
 	vecs, err := geminiBatchEmbed(ctx, texts)
 	if err != nil {
-		fmt.Printf("Batch embed failed: %v — falling back to sequential\n", err)
+		// Same provider, one row at a time — not a fallback. A provider-level
+		// failure (bad key, quota) fails here too, just more slowly.
+		fmt.Printf("Batch embed failed: %v — retrying sequentially (same provider)\n", err)
 		ok, fail := 0, 0
 		for _, r := range rows {
 			if err := embedMemory(ctx, pool, r.ID); err != nil {
@@ -400,8 +523,8 @@ func embedBatch(ctx context.Context, pool *pgxpool.Pool, rows []memoryRow) (int,
 	ok, fail := 0, 0
 	for i, r := range rows {
 		_, err := pool.Exec(ctx,
-			`UPDATE memories SET embedding = $1 WHERE id = $2`,
-			pgvector.NewVector(vecs[i]), r.ID,
+			`UPDATE memories SET embedding = $1, embed_model = $2 WHERE id = $3`,
+			pgvector.NewVector(vecs[i]), activeEmbedModel(), r.ID,
 		)
 		if err != nil {
 			fmt.Printf("Error storing #%d: %v\n", r.ID, err)
