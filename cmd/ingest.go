@@ -10,11 +10,18 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 )
 
-const jsonlArchiveDir = "/mnt/hs_data/CTA/jsonl"
+// jsonlArchiveDir is overridable via CTA_JSONL_DIR for hosts without /mnt (e.g. macOS).
+var jsonlArchiveDir = func() string {
+	if v := os.Getenv("CTA_JSONL_DIR"); v != "" {
+		return v
+	}
+	return "/mnt/hs_data/CTA/jsonl"
+}()
 
 var ingestSessionID string
 
@@ -42,12 +49,12 @@ The JSONL file is also archived to /mnt/hs_data/CTA/jsonl/.
 // --- JSONL schema types ---
 
 type jsonlEntry struct {
-	Type      string       `json:"type"`
-	UUID      string       `json:"uuid"`
-	SessionID string       `json:"sessionId"`
-	Slug      string       `json:"slug"`
-	Timestamp string       `json:"timestamp"`
-	Message   *jsonlMsg    `json:"message"`
+	Type      string    `json:"type"`
+	UUID      string    `json:"uuid"`
+	SessionID string    `json:"sessionId"`
+	Slug      string    `json:"slug"`
+	Timestamp string    `json:"timestamp"`
+	Message   *jsonlMsg `json:"message"`
 }
 
 type jsonlMsg struct {
@@ -67,10 +74,10 @@ type contentBlock struct {
 // --- Extracted turn ---
 
 type parsedTurn struct {
-	Role         string   // "user", "assistant", "tool_result"
-	Text         string   // main text content
-	ToolNames    []string // tool names used (assistant turns)
-	ToolSummary  []string // brief tool input summaries
+	Role        string   // "user", "assistant", "tool_result"
+	Text        string   // main text content
+	ToolNames   []string // tool names used (assistant turns)
+	ToolSummary []string // brief tool input summaries
 }
 
 // --- Constants ---
@@ -91,9 +98,24 @@ func ingestFile(filePath string, sessionID string) error {
 		return fmt.Errorf("resolve path: %w", err)
 	}
 
-	slug, turns, err := parseJSONLSession(absPath)
+	format, err := detectJSONLFormat(absPath)
 	if err != nil {
 		return err
+	}
+
+	var slug string
+	var turns []parsedTurn
+
+	if format == "codex" {
+		slug, turns, err = parseCodexSession(absPath)
+		if err != nil {
+			return err
+		}
+	} else {
+		slug, turns, err = parseJSONLSession(absPath)
+		if err != nil {
+			return err
+		}
 	}
 
 	if len(turns) == 0 {
@@ -133,6 +155,11 @@ func ingestFile(filePath string, sessionID string) error {
 	totalParts := len(parts)
 	var ids []int
 
+	sourceTag := "claude-code"
+	if format == "codex" {
+		sourceTag = "codex"
+	}
+
 	for pi, part := range parts {
 		partNum := pi + 1
 
@@ -154,7 +181,7 @@ func ingestFile(filePath string, sessionID string) error {
 			fpKey = fmt.Sprintf("%s#part%d", archivePath, partNum)
 		}
 
-		tags := []string{"session", "ingest", "claude-code"}
+		tags := []string{"session", "ingest", sourceTag}
 		if totalParts > 1 {
 			tags = append(tags, fmt.Sprintf("part-%d-of-%d", partNum, totalParts))
 		}
@@ -172,6 +199,12 @@ func ingestFile(filePath string, sessionID string) error {
 				updated_at  = now()
 			RETURNING id
 		`
+
+		// Sanitize all text fields to remove invalid UTF-8 sequences
+		// (Codex sessions occasionally contain broken multi-byte chars)
+		tagged = strings.ToValidUTF8(tagged, "")
+		name = strings.ToValidUTF8(name, "")
+		description = strings.ToValidUTF8(description, "")
 
 		var id int
 		err = pool.QueryRow(ctx, query,
@@ -193,8 +226,12 @@ func ingestFile(filePath string, sessionID string) error {
 		parentContent := buildParentGemContent(baseName, turns, parts, ids)
 		parentDesc := buildParentGemDescription(baseName, turns, parts)
 		parentFP := archivePath + "#parent"
-		parentTags := []string{"session", "ingest", "claude-code", "parent-gem",
+		parentTags := []string{"session", "ingest", sourceTag, "parent-gem",
 			fmt.Sprintf("parts-%d", totalParts)}
+
+		// Sanitize parent gem content
+		parentContent = strings.ToValidUTF8(parentContent, "")
+		parentDesc = strings.ToValidUTF8(parentDesc, "")
 
 		var pid int
 		err = pool.QueryRow(ctx, `
@@ -642,7 +679,7 @@ func extractTurn(entry jsonlEntry) parsedTurn {
 				textParts = append(textParts, resultText)
 			}
 
-		// Skip "thinking", "tool_reference", etc.
+			// Skip "thinking", "tool_reference", etc.
 		}
 	}
 
@@ -802,4 +839,331 @@ func archiveJSONL(srcPath string) (string, error) {
 	}
 
 	return dstPath, nil
+}
+
+type codexEntry struct {
+	Type      string          `json:"type"`
+	Timestamp string          `json:"timestamp"`
+	Payload   json.RawMessage `json:"payload"`
+}
+
+type codexSessionMeta struct {
+	ID            string `json:"id"`
+	Timestamp     string `json:"timestamp"`
+	CWD           string `json:"cwd"`
+	ModelProvider string `json:"model_provider"`
+	CLIVersion    string `json:"cli_version"`
+}
+
+type codexResponseItem struct {
+	Type      string          `json:"type"`
+	Role      string          `json:"role"`
+	Name      string          `json:"name"`
+	CallID    string          `json:"call_id"`
+	Arguments string          `json:"arguments"`
+	Output    string          `json:"output"`
+	Content   json.RawMessage `json:"content"`
+}
+
+type codexContentBlock struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+}
+
+func detectJSONLFormat(filePath string) (string, error) {
+	f, err := os.Open(filePath)
+	if err != nil {
+		return "", fmt.Errorf("open JSONL: %w", err)
+	}
+	defer f.Close()
+
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 0, 1024*1024), 10*1024*1024)
+
+	for scanner.Scan() {
+		line := bytes.TrimSpace(scanner.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+
+		var probe struct {
+			Type string `json:"type"`
+		}
+		if json.Unmarshal(line, &probe) != nil {
+			return "claude", nil
+		}
+
+		switch probe.Type {
+		case "session_meta":
+			return "codex", nil
+		case "user", "assistant":
+			return "claude", nil
+		default:
+			return "claude", nil
+		}
+	}
+
+	if err := scanner.Err(); err != nil {
+		return "", fmt.Errorf("scan JSONL: %w", err)
+	}
+
+	return "claude", nil
+}
+
+func parseCodexSession(filePath string) (name string, turns []parsedTurn, err error) {
+	f, err := os.Open(filePath)
+	if err != nil {
+		return "", nil, fmt.Errorf("open JSONL: %w", err)
+	}
+	defer f.Close()
+
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 0, 1024*1024), 10*1024*1024)
+
+	var currentAssistant *parsedTurn
+
+	flushAssistant := func() {
+		if currentAssistant == nil {
+			return
+		}
+		if currentAssistant.Text != "" || len(currentAssistant.ToolNames) > 0 {
+			turns = append(turns, *currentAssistant)
+		}
+		currentAssistant = nil
+	}
+
+	for scanner.Scan() {
+		line := bytes.TrimSpace(scanner.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+
+		var entry codexEntry
+		if err := json.Unmarshal(line, &entry); err != nil {
+			continue
+		}
+
+		switch entry.Type {
+		case "session_meta":
+			if name == "" {
+				var meta codexSessionMeta
+				if json.Unmarshal(entry.Payload, &meta) == nil {
+					ts := meta.Timestamp
+					if strings.TrimSpace(ts) == "" {
+						ts = entry.Timestamp
+					}
+					name = buildCodexSessionName(meta.ID, ts)
+				}
+			}
+
+		case "event_msg", "turn_context":
+			continue
+
+		case "response_item":
+			var item codexResponseItem
+			if json.Unmarshal(entry.Payload, &item) != nil {
+				continue
+			}
+
+			switch {
+			case item.Role == "developer":
+				continue
+
+			case item.Type == "reasoning" || item.Type == "web_search_call":
+				continue
+
+			case item.Type == "function_call":
+				if currentAssistant == nil {
+					currentAssistant = &parsedTurn{Role: "assistant"}
+				}
+				if item.Name != "" {
+					currentAssistant.ToolNames = append(currentAssistant.ToolNames, item.Name)
+					summary := summarizeCodexToolInput(item.Name, item.Arguments)
+					if summary != "" {
+						currentAssistant.ToolSummary = append(currentAssistant.ToolSummary, fmt.Sprintf("%s: %s", item.Name, summary))
+					}
+				}
+
+			case item.Type == "function_call_output":
+				flushAssistant()
+				output := strings.TrimSpace(item.Output)
+				if output == "" {
+					continue
+				}
+				if len(output) > 200 {
+					output = output[:200] + "..."
+				}
+				turns = append(turns, parsedTurn{
+					Role: "tool_result",
+					Text: output,
+				})
+
+			case item.Role == "user":
+				flushAssistant()
+				text := extractCodexContentText(item.Content, "input_text")
+				if text == "" {
+					continue
+				}
+				turns = append(turns, parsedTurn{
+					Role: "user",
+					Text: text,
+				})
+
+			case item.Role == "assistant":
+				flushAssistant()
+				text := extractCodexContentText(item.Content, "output_text")
+				currentAssistant = &parsedTurn{
+					Role: "assistant",
+					Text: text,
+				}
+			}
+		}
+	}
+
+	if err := scanner.Err(); err != nil {
+		return "", nil, fmt.Errorf("scan JSONL: %w", err)
+	}
+
+	flushAssistant()
+
+	if name == "" {
+		name = buildCodexSessionName("", "")
+	}
+
+	return name, turns, nil
+}
+
+func summarizeCodexToolInput(name string, argsJSON string) string {
+	argsJSON = strings.TrimSpace(argsJSON)
+	if argsJSON == "" {
+		return ""
+	}
+
+	switch name {
+	case "exec_command":
+		var m map[string]interface{}
+		if json.Unmarshal([]byte(argsJSON), &m) == nil {
+			if cmd, ok := m["cmd"].(string); ok {
+				return trimContent(cmd, 120)
+			}
+		}
+	case "apply_patch":
+		if p := extractPatchFilePath(argsJSON); p != "" {
+			return p
+		}
+		return "patch applied"
+	case "update_plan":
+		return "plan update"
+	}
+
+	var m map[string]interface{}
+	if json.Unmarshal([]byte(argsJSON), &m) != nil {
+		return ""
+	}
+
+	if s := firstStringValue(m); s != "" {
+		return trimContent(s, 100)
+	}
+
+	return ""
+}
+
+func buildCodexSessionName(id string, timestamp string) string {
+	suffix := id
+	if len(suffix) > 8 {
+		suffix = suffix[:8]
+	}
+	if suffix == "" {
+		suffix = "session"
+	}
+
+	day := "unknown"
+	if ts := parseCodexTimestamp(timestamp); !ts.IsZero() {
+		day = ts.Format("20060102")
+	}
+
+	return fmt.Sprintf("codex-%s-%s", day, suffix)
+}
+
+func parseCodexTimestamp(timestamp string) time.Time {
+	timestamp = strings.TrimSpace(timestamp)
+	if timestamp == "" {
+		return time.Time{}
+	}
+
+	formats := []string{
+		time.RFC3339Nano,
+		time.RFC3339,
+		"2006-01-02T15:04:05.999999999",
+		"2006-01-02T15:04:05",
+	}
+
+	for _, layout := range formats {
+		if ts, err := time.Parse(layout, timestamp); err == nil {
+			return ts
+		}
+	}
+
+	return time.Time{}
+}
+
+func extractCodexContentText(raw json.RawMessage, blockType string) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '[' {
+		return ""
+	}
+
+	var blocks []codexContentBlock
+	if json.Unmarshal(raw, &blocks) != nil {
+		return ""
+	}
+
+	var parts []string
+	for _, block := range blocks {
+		if block.Type == blockType && strings.TrimSpace(block.Text) != "" {
+			parts = append(parts, block.Text)
+		}
+	}
+
+	return strings.Join(parts, "\n")
+}
+
+func extractPatchFilePath(patch string) string {
+	lines := strings.Split(patch, "\n")
+	for _, line := range lines {
+		line = strings.TrimSpace(line)
+		switch {
+		case strings.HasPrefix(line, "*** Update File: "):
+			return strings.TrimSpace(strings.TrimPrefix(line, "*** Update File: "))
+		case strings.HasPrefix(line, "*** Add File: "):
+			return strings.TrimSpace(strings.TrimPrefix(line, "*** Add File: "))
+		case strings.HasPrefix(line, "*** Delete File: "):
+			return strings.TrimSpace(strings.TrimPrefix(line, "*** Delete File: "))
+		case strings.HasPrefix(line, "*** Move to: "):
+			return strings.TrimSpace(strings.TrimPrefix(line, "*** Move to: "))
+		}
+	}
+	return ""
+}
+
+func firstStringValue(v interface{}) string {
+	switch x := v.(type) {
+	case string:
+		if x != "" {
+			return x
+		}
+	case map[string]interface{}:
+		for _, value := range x {
+			if s := firstStringValue(value); s != "" {
+				return s
+			}
+		}
+	case []interface{}:
+		for _, value := range x {
+			if s := firstStringValue(value); s != "" {
+				return s
+			}
+		}
+	}
+	return ""
 }
